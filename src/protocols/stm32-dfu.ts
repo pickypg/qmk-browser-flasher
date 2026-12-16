@@ -1,5 +1,5 @@
 import { verifyFlash } from "../core/verify.js";
-import type { FlashPhase, FlashResult, FlashStepEvent } from "../types/index.js";
+import type { FirmwareBackup, FlashPhase, FlashResult, FlashStepEvent } from "../types/index.js";
 import { type DfuSeSegment, findSegment, parseDfuSeMemoryLayout } from "./dfuse-memory-layout.js";
 import { findInterfaceStringIndex, getConfigurationDescriptor, getDefaultLangId, getStringDescriptor } from "./usb-descriptors.js";
 
@@ -22,6 +22,7 @@ const STATE_DFU_IDLE = 2;
 const STATE_DFU_DNBUSY = 4;
 const STATE_DFU_DNLOAD_IDLE = 5;
 const STATE_DFU_MANIFEST = 7;
+const STATE_DFU_UPLOAD_IDLE = 9;
 const STATE_DFU_ERROR = 10;
 
 const STATUS_OK = 0;
@@ -203,13 +204,18 @@ async function dfuAbort(device: USBDevice, interfaceNumber: number): Promise<voi
   }
 }
 
-/** Clears any leftover dfuERROR state from a previous session before this
- * run sends its first command — a fresh DFU-mode entry should already be
- * dfuIDLE, but this makes that an assertion rather than an assumption. */
+/** Returns the device to dfuIDLE before this run sends its first command. A
+ * fresh DFU-mode entry should already be there, but an operation that failed
+ * partway can leave dfuERROR, or one of the mid-transfer idle states, behind
+ * — and retrying or restoring has to work from those too. */
 async function ensureIdle(device: USBDevice, interfaceNumber: number): Promise<void> {
   let status = await dfuGetStatus(device, interfaceNumber);
   if (status.state === STATE_DFU_ERROR) {
     await dfuClearStatus(device, interfaceNumber);
+    status = await dfuGetStatus(device, interfaceNumber);
+  }
+  if (status.state === STATE_DFU_DNLOAD_IDLE || status.state === STATE_DFU_UPLOAD_IDLE) {
+    await dfuAbort(device, interfaceNumber);
     status = await dfuGetStatus(device, interfaceNumber);
   }
   if (status.state !== STATE_DFU_IDLE) {
@@ -332,14 +338,79 @@ async function eraseChunkRange(
   }
 }
 
-export async function flashStm32Dfu(device: USBDevice, bytes: Uint8Array, onStep?: (event: FlashStepEvent) => void): Promise<FlashResult> {
+interface FlashRegion {
+  readonly interfaceNumber: number;
+  readonly segments: readonly DfuSeSegment[];
+  readonly flashStart: number;
+  readonly totalFlashSize: number;
+}
+
+/** Selects the main-flash alternate setting and reports its extent. */
+async function selectFlashRegion(device: USBDevice): Promise<FlashRegion> {
   const { interfaceNumber } = findDfuInterface(device);
   const { alternateSetting, segments } = await findFlashAlternate(device, interfaceNumber);
   await device.selectAlternateInterface(interfaceNumber, alternateSetting);
 
   const flashStart = Math.min(...segments.map((s) => s.start));
   const flashEnd = Math.max(...segments.map((s) => s.end));
-  const totalFlashSize = flashEnd - flashStart + 1;
+  return { interfaceNumber, segments, flashStart, totalFlashSize: flashEnd - flashStart + 1 };
+}
+
+/** Reads `length` bytes from `start`. Leaves the device in
+ * dfuUPLOAD-IDLE — the caller must ABORT before sending a DFU_DNLOAD. */
+async function readFlashRange(
+  device: USBDevice,
+  interfaceNumber: number,
+  start: number,
+  length: number,
+  onProgress: (current: number, detail: string) => void,
+): Promise<Uint8Array> {
+  const result = new Uint8Array(length);
+  await withContext("Setting address for readback", () => runSpecialCommand(device, interfaceNumber, encodeSetAddress(start)));
+  let transaction = DATA_TRANSACTION;
+  for (let offset = 0; offset < length; offset += DEFAULT_TRANSFER_SIZE) {
+    const blockLength = Math.min(DEFAULT_TRANSFER_SIZE, length - offset);
+    const readLabel = `Reading block at offset 0x${offset.toString(16)}`;
+    const block = await withContext(readLabel, async () => {
+      const data = await dfuUpload(device, interfaceNumber, transaction, blockLength);
+      if (data.length !== blockLength) {
+        throw new Error(`Short read: expected ${blockLength} bytes, got ${data.length}`);
+      }
+      return data;
+    });
+    result.set(block, offset);
+    transaction += 1;
+    onProgress(offset + blockLength, readLabel);
+  }
+  return result;
+}
+
+/** Reads the whole flash chip without modifying it, and returns the device
+ * to dfuIDLE so a flash can follow in the same session. Fails on a chip with
+ * readout protection enabled. */
+export async function backupStm32Dfu(device: USBDevice, onStep?: (event: FlashStepEvent) => void): Promise<FirmwareBackup> {
+  const label = "Backing up current firmware";
+  return runPhaseStep(onStep, "backing-up", label, async () => {
+    const { interfaceNumber, segments, flashStart, totalFlashSize } = await selectFlashRegion(device);
+    // A hole or unreadable area would make this something other than the
+    // complete image it's labelled as.
+    const describedBytes = segments.reduce((sum, s) => sum + (s.end - s.start + 1), 0);
+    if (describedBytes !== totalFlashSize || segments.some((s) => !s.readable)) {
+      throw new Error("The device's flash isn't one continuous readable region");
+    }
+
+    await ensureIdle(device, interfaceNumber);
+    const bytes = await readFlashRange(device, interfaceNumber, flashStart, totalFlashSize, (current, detail) =>
+      onStep?.({ phase: "backing-up", label, status: "progress", current, total: totalFlashSize, detail }),
+    );
+    await withContext("Returning to dfuIDLE after backup", () => dfuAbort(device, interfaceNumber));
+
+    return { protocol: "stm32-dfu", startAddress: flashStart, bytes, coverage: "full-chip", serialNumber: device.serialNumber, createdAt: new Date() };
+  });
+}
+
+export async function flashStm32Dfu(device: USBDevice, bytes: Uint8Array, onStep?: (event: FlashStepEvent) => void): Promise<FlashResult> {
+  const { interfaceNumber, segments, flashStart, totalFlashSize } = await selectFlashRegion(device);
   const totalBytes = bytes.length;
 
   if (totalBytes > totalFlashSize) {
@@ -389,19 +460,11 @@ export async function flashStm32Dfu(device: USBDevice, bytes: Uint8Array, onStep
     throw error;
   }
 
-  const readback = new Uint8Array(totalBytes);
-  await runPhaseStep(onStep, "verifying", "Verifying firmware", async () => {
-    await withContext("Setting address for readback", () => runSpecialCommand(device, interfaceNumber, encodeSetAddress(flashStart)));
-    let transaction = DATA_TRANSACTION;
-    for (let offset = 0; offset < totalBytes; offset += DEFAULT_TRANSFER_SIZE) {
-      const length = Math.min(DEFAULT_TRANSFER_SIZE, totalBytes - offset);
-      const readLabel = `Reading block at offset 0x${offset.toString(16)}`;
-      const block = await withContext(readLabel, () => dfuUpload(device, interfaceNumber, transaction, length));
-      readback.set(block, offset);
-      transaction += 1;
-      onStep?.({ phase: "verifying", label: "Verifying firmware", status: "progress", current: offset + length, total: totalBytes, detail: readLabel });
-    }
-  });
+  const readback = await runPhaseStep(onStep, "verifying", "Verifying firmware", () =>
+    readFlashRange(device, interfaceNumber, flashStart, totalBytes, (current, detail) =>
+      onStep?.({ phase: "verifying", label: "Verifying firmware", status: "progress", current, total: totalBytes, detail }),
+    ),
+  );
 
   const verified = verifyFlash(bytes, readback);
   if (!verified) {

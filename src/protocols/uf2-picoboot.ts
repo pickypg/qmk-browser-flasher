@@ -1,5 +1,5 @@
 import { verifyFlash } from "../core/verify.js";
-import type { FlashPhase, FlashResult, FlashStepEvent } from "../types/index.js";
+import type { FirmwareBackup, FlashPhase, FlashResult, FlashStepEvent } from "../types/index.js";
 
 // RP2040's PICOBOOT interface — a vendor-specific USB interface the ROM
 // bootloader exposes alongside its mass-storage (UF2 drag-and-drop)
@@ -228,6 +228,75 @@ async function reboot(device: USBDevice, iface: PicobootInterface, pc: number, s
   await runCommand(device, iface.outEndpoint, iface.inEndpoint, PC_REBOOT, 12, Array.from(buf));
 }
 
+/** Reads `length` bytes from `start`, one sector per command. */
+async function readFlashRange(
+  device: USBDevice,
+  iface: PicobootInterface,
+  start: number,
+  length: number,
+  onProgress: (current: number, detail: string) => void,
+): Promise<Uint8Array> {
+  const result = new Uint8Array(length);
+  for (let offset = 0; offset < length; offset += SECTOR_SIZE) {
+    const blockLength = Math.min(SECTOR_SIZE, length - offset);
+    const readLabel = `Reading block at offset 0x${offset.toString(16)}`;
+    const block = await withContext(readLabel, async () => {
+      const data = await readFlash(device, iface, start + offset, blockLength);
+      if (data.length !== blockLength) {
+        throw new Error(`Short read: expected ${blockLength} bytes, got ${data.length}`);
+      }
+      return data;
+    });
+    result.set(block, offset);
+    onProgress(offset + blockLength, readLabel);
+  }
+  return result;
+}
+
+/** Number of bytes flashing `imageLength` bytes will erase. */
+export function erasedLength(imageLength: number): number {
+  return Math.ceil(imageLength / SECTOR_SIZE) * SECTOR_SIZE;
+}
+
+/** Reads the sectors that flashing `imageLength` bytes will erase, without
+ * modifying them. Not the whole chip: its size isn't known (see
+ * docs/SAFETY.md). `existing` is a backup already covering the first
+ * sectors — only the ones after it are read, and the result covers both. */
+export async function backupUf2Picoboot(
+  device: USBDevice,
+  imageLength: number,
+  existing?: FirmwareBackup,
+  onStep?: (event: FlashStepEvent) => void,
+): Promise<FirmwareBackup> {
+  const label = "Backing up current firmware";
+  return runPhaseStep(onStep, "backing-up", label, async () => {
+    const iface = findPicobootInterface(device);
+    const skip = existing?.bytes.length ?? 0;
+    const total = Math.max(erasedLength(imageLength), skip);
+
+    await withContext("Resetting PICOBOOT interface", () => resetInterface(device, iface));
+    await withContext("Gaining exclusive access", () => exclusiveAccess(device, iface, true));
+    await withContext("Exiting XIP", () => exitXip(device, iface));
+    const added = await readFlashRange(device, iface, RP2040_FLASH_BASE + skip, total - skip, (current, detail) =>
+      onStep?.({ phase: "backing-up", label, status: "progress", current: skip + current, total, detail }),
+    );
+
+    const bytes = new Uint8Array(total);
+    if (existing) {
+      bytes.set(existing.bytes);
+    }
+    bytes.set(added, skip);
+    return {
+      protocol: "uf2-picoboot",
+      startAddress: RP2040_FLASH_BASE,
+      bytes,
+      coverage: "erased-range",
+      serialNumber: device.serialNumber,
+      createdAt: existing?.createdAt ?? new Date(),
+    };
+  });
+}
+
 export async function flashUf2Picoboot(device: USBDevice, bytes: Uint8Array, onStep?: (event: FlashStepEvent) => void): Promise<FlashResult> {
   if (bytes.length === 0) {
     throw new Error("Firmware is empty");
@@ -278,16 +347,11 @@ export async function flashUf2Picoboot(device: USBDevice, bytes: Uint8Array, onS
     throw error;
   }
 
-  const readback = new Uint8Array(totalBytes);
-  await runPhaseStep(onStep, "verifying", "Verifying firmware", async () => {
-    for (let offset = 0; offset < totalBytes; offset += SECTOR_SIZE) {
-      const length = Math.min(SECTOR_SIZE, totalBytes - offset);
-      const readLabel = `Reading block at offset 0x${offset.toString(16)}`;
-      const block = await withContext(readLabel, () => readFlash(device, iface, flashStart + offset, length));
-      readback.set(block, offset);
-      onStep?.({ phase: "verifying", label: "Verifying firmware", status: "progress", current: offset + length, total: totalBytes, detail: readLabel });
-    }
-  });
+  const readback = await runPhaseStep(onStep, "verifying", "Verifying firmware", () =>
+    readFlashRange(device, iface, flashStart, totalBytes, (current, detail) =>
+      onStep?.({ phase: "verifying", label: "Verifying firmware", status: "progress", current, total: totalBytes, detail }),
+    ),
+  );
 
   const verified = verifyFlash(bytes, readback);
   if (!verified) {

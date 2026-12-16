@@ -3,6 +3,7 @@ import type { FlashPhase, FlashStepEvent } from "../../types/index.js";
 /** Unit word used when formatting a live "current / total" status, keyed
  * by phase — omitted phases (preparing/finishing) never carry current/total. */
 const PROGRESS_UNITS: Partial<Record<FlashPhase, string>> = {
+  "backing-up": "bytes",
   flashing: "bytes",
   verifying: "bytes",
 };

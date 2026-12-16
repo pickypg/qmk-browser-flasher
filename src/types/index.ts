@@ -46,7 +46,21 @@ export interface FirmwareImage {
   readonly startAddress: number;
 }
 
-export type FlashPhase = "preparing" | "flashing" | "verifying" | "finishing";
+export type FlashPhase = "backing-up" | "preparing" | "flashing" | "verifying" | "finishing";
+
+/** Firmware read off a device before it was overwritten. */
+export interface FirmwareBackup {
+  readonly protocol: Protocol;
+  readonly startAddress: number;
+  readonly bytes: Uint8Array;
+  /** "full-chip" stands alone as a firmware image. "erased-range" only
+   * covers the sectors a flash was about to erase, so it's only meaningful
+   * for undoing that flash on the same device. */
+  readonly coverage: "full-chip" | "erased-range";
+  /** As reported by the bootloader — can be missing or non-unique. */
+  readonly serialNumber: string | null;
+  readonly createdAt: Date;
+}
 
 /**
  * "progress" events are frequent (e.g. once per transfer chunk) and only

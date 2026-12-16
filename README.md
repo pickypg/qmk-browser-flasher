@@ -13,6 +13,10 @@ tested and [`docs/SAFETY.md`](docs/SAFETY.md) for bricking risk and
 recovery. HalfKay/Teensy and Caterina/AVR109 support are planned but
 blocked on hardware to test against (see `plan.md` §7).
 
+The current firmware is backed up before flashing by default, so it can be
+restored if the new firmware fails or misbehaves — see
+[`docs/SAFETY.md`](docs/SAFETY.md) for what the backup covers.
+
 ## Development
 
 ```sh

@@ -1,14 +1,16 @@
 import { findBoardByHidIds } from "./board-db/index.js";
+import { type BackupOutcome, BackupSession, type BackupTarget } from "./core/backup.js";
 import { requestUsbDevice, watchForDisconnect } from "./core/device-picker.js";
 import { parseBin } from "./core/firmware-parser/bin.js";
 import { findDfuSuffix } from "./core/firmware-parser/dfu-suffix.js";
 import { parseIntelHex } from "./core/firmware-parser/intel-hex.js";
 import { parseUf2 } from "./core/firmware-parser/uf2.js";
 import { findUsbDeviceDescriptor } from "./core/firmware-parser/usb-descriptor.js";
-import { flashStm32Dfu, STM32_FLASH_BASE } from "./protocols/stm32-dfu.js";
-import { flashUf2Picoboot, RP2040_FLASH_BASE } from "./protocols/uf2-picoboot.js";
+import { STM32_FLASH_BASE } from "./protocols/stm32-dfu.js";
+import { RP2040_FLASH_BASE } from "./protocols/uf2-picoboot.js";
 import "./styles.css";
-import type { BoardEntry, FlashableDevice, FlashResult, FlashStepEvent, Protocol } from "./types/index.js";
+import type { BoardEntry, FlashableDevice, FlashStepEvent, Protocol } from "./types/index.js";
+import { downloadBackup } from "./ui/backup-file.js";
 import { isHexFile, isUf2File, wireDropzone } from "./ui/components/dropzone.js";
 import { renderErrorScreen } from "./ui/components/error-screen.js";
 import { renderPicker } from "./ui/components/picker.js";
@@ -95,6 +97,11 @@ function render(): void {
           <input type="checkbox" id="confirm-checkbox" />
           I understand this will erase and overwrite the keyboard's firmware.
         </label>
+        <label class="confirm-label">
+          <input type="checkbox" id="backup-checkbox" checked />
+          Back up current firmware first
+        </label>
+        <p class="result-detail">If the whole chip can be read, the backup is also downloaded as a file. It may include saved macros, so keep it private.</p>
         <button type="button" id="flash-button" class="primary" disabled>Flash firmware</button>
       </section>
 
@@ -116,6 +123,13 @@ function render(): void {
       <section class="panel" data-role="result-panel" hidden>
         <div data-role="result-content"></div>
         <button type="button" id="reset-button">Flash another firmware</button>
+      </section>
+
+      <section class="panel" data-role="backup-panel" hidden>
+        <h2>Backup</h2>
+        <p class="result-detail" data-role="backup-info"></p>
+        <button type="button" id="restore-button">Restore previous firmware</button>
+        <button type="button" id="download-backup-button">Download backup</button>
       </section>
     </div>
   `;
@@ -140,6 +154,11 @@ function wire(app: HTMLDivElement): void {
   const resultPanel = app.querySelector<HTMLElement>('[data-role="result-panel"]')!;
   const resultContent = app.querySelector<HTMLDivElement>('[data-role="result-content"]')!;
   const resetButton = app.querySelector<HTMLButtonElement>("#reset-button")!;
+  const backupCheckbox = app.querySelector<HTMLInputElement>("#backup-checkbox")!;
+  const backupPanel = app.querySelector<HTMLElement>('[data-role="backup-panel"]')!;
+  const backupInfo = app.querySelector<HTMLParagraphElement>('[data-role="backup-info"]')!;
+  const restoreButton = app.querySelector<HTMLButtonElement>("#restore-button")!;
+  const downloadBackupButton = app.querySelector<HTMLButtonElement>("#download-backup-button")!;
   const mismatchWarning = app.querySelector<HTMLParagraphElement>('[data-role="mismatch-warning"]')!;
 
   let firmwareBytes: Uint8Array | null = null;
@@ -148,6 +167,9 @@ function wire(app: HTMLDivElement): void {
   let unwatchDisconnect: (() => void) | null = null;
   let selectedBoard: BoardEntry | undefined;
   let detectedFirmwareBoard: BoardEntry | undefined;
+  /** True while a backup, flash or restore is using the device. */
+  let busy = false;
+  const backups = new BackupSession();
 
   function updateMismatchWarning(): void {
     mismatchWarning.textContent =
@@ -175,7 +197,10 @@ function wire(app: HTMLDivElement): void {
 
   function updateFlashButtonState(): void {
     confirmPanel.hidden = !(firmwareBytes && device);
-    flashButton.disabled = !(firmwareBytes && device && confirmCheckbox.checked);
+    flashButton.disabled = busy || !(firmwareBytes && device && confirmCheckbox.checked);
+    if (busy) {
+      return;
+    }
     if (firmwareBytes && device) {
       updateStatus("confirm-flash");
     } else if (firmwareBytes || device) {
@@ -183,6 +208,46 @@ function wire(app: HTMLDivElement): void {
     } else {
       updateStatus("select-firmware");
     }
+  }
+
+  function updateBackupPanel(): void {
+    const backup = backups.current;
+    backupPanel.hidden = busy || !backup;
+    if (!backup) {
+      return;
+    }
+    const fullChip = backup.coverage === "full-chip";
+    downloadBackupButton.hidden = !fullChip;
+    backupInfo.textContent =
+      `Firmware from before the flash, saved at ${backup.createdAt.toLocaleTimeString()}. ` +
+      "To restore it, the keyboard must be in bootloader mode. If it has restarted, put it back in bootloader mode first. " +
+      (fullChip ? "The backup may include saved macros." : "This backup is only held in this page: reloading or closing the page loses it.");
+  }
+
+  function setBusy(value: boolean): void {
+    busy = value;
+    for (const button of [pairButton, resetButton]) {
+      button.disabled = value;
+    }
+    updateBackupPanel();
+    updateFlashButtonState();
+  }
+
+  function showError(options: Parameters<typeof renderErrorScreen>[1]): void {
+    resultPanel.hidden = false;
+    resultPanel.classList.remove("done");
+    resultPanel.classList.add("errored");
+    renderErrorScreen(resultContent, options);
+    updateStatus("error");
+  }
+
+  async function pair(): Promise<void> {
+    const paired = await requestUsbDevice();
+    unwatchDisconnect?.();
+    device = paired;
+    deviceInfo.textContent = `Paired: ${paired.productName}`;
+    unwatchDisconnect = paired.transport === "usb" ? watchForDisconnect(navigator.usb, paired.device, handleDeviceDisconnected) : null;
+    updateFlashButtonState();
   }
 
   function acceptFirmware(file: File): void {
@@ -245,27 +310,41 @@ function wire(app: HTMLDivElement): void {
   );
 
   pairButton.addEventListener("click", () => {
-    void requestUsbDevice()
-      .then((paired) => {
-        unwatchDisconnect?.();
-        device = paired;
-        deviceInfo.textContent = `Paired: ${paired.productName}`;
-        unwatchDisconnect = paired.transport === "usb" ? watchForDisconnect(navigator.usb, paired.device, handleDeviceDisconnected) : null;
-        updateFlashButtonState();
-      })
-      .catch((error: unknown) => {
-        deviceInfo.textContent = `Pairing failed: ${error instanceof Error ? error.message : String(error)}`;
-      });
+    void pair().catch((error: unknown) => {
+      deviceInfo.textContent = `Pairing failed: ${error instanceof Error ? error.message : String(error)}`;
+    });
   });
 
   confirmCheckbox.addEventListener("change", updateFlashButtonState);
 
-  flashButton.addEventListener("click", () => {
-    if (!firmwareBytes || !device) {
+  /** The paired device, if it speaks a protocol this tool can flash. */
+  function flashTarget(): BackupTarget | null {
+    if (device?.transport === "usb" && (device.protocol === "stm32-dfu" || device.protocol === "uf2-picoboot")) {
+      return { protocol: device.protocol, device: device.device };
+    }
+    return null;
+  }
+
+  /** A physical disconnect can surface as an ordinary transfer failure (e.g.
+   * "stall") before the WebUSB `disconnect` event that clears `device` (via
+   * handleDeviceDisconnected) has had a chance to fire — confirmed on real
+   * hardware, not just a theoretical race. Give it a brief window to arrive
+   * before deciding which message to show. */
+  async function wasDisconnected(): Promise<boolean> {
+    if (device) {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+    return !device;
+  }
+
+  async function startFlash(withBackup: boolean): Promise<void> {
+    if (!firmwareBytes || !device || busy) {
       return;
     }
+    const bytes = firmwareBytes;
+    const target = flashTarget();
 
-    if (device.transport !== "usb" || (device.protocol !== "stm32-dfu" && device.protocol !== "uf2-picoboot")) {
+    if (!target) {
       resultPanel.hidden = false;
       resultPanel.classList.add("errored");
       resultContent.innerHTML = `<p class="result-text error">Protocol "${device.protocol}" is not implemented yet.</p>`;
@@ -279,25 +358,60 @@ function wire(app: HTMLDivElement): void {
     // STM32 board) — neither flasher would catch this itself, since
     // neither reads the firmware's own start address, only the device's.
     // Catch it here, before starting any actual USB communication.
-    const expectedBase = EXPECTED_FLASH_BASE[device.protocol];
+    const expectedBase = EXPECTED_FLASH_BASE[target.protocol];
     if (expectedBase !== undefined && firmwareFlashBase !== undefined && firmwareFlashBase !== expectedBase) {
-      resultPanel.hidden = false;
-      resultPanel.classList.add("errored");
-      renderErrorScreen(resultContent, {
+      showError({
         title: "Firmware/device mismatch",
-        message: `This firmware starts at 0x${firmwareFlashBase.toString(16)}, but the paired device's "${device.protocol}" bootloader expects flash starting at 0x${expectedBase.toString(16)} — it doesn't look like it's for this device.`,
+        message: `This firmware starts at 0x${firmwareFlashBase.toString(16)}, but the paired device's "${target.protocol}" bootloader expects flash starting at 0x${expectedBase.toString(16)} — it doesn't look like it's for this device.`,
         retryLabel: "Choose different firmware",
         onRetry: () => firmwareInput.click(),
       });
-      updateStatus("error");
       return;
     }
 
-    flashButton.disabled = true;
+    await runOnDevice("flash", target, withBackup, bytes);
+  }
+
+  async function startRestore(): Promise<void> {
+    const backup = backups.current;
+    if (!backup || busy) {
+      return;
+    }
+    if (!device) {
+      try {
+        await pair();
+      } catch (error) {
+        showError({
+          title: "Pairing failed",
+          message: `${error instanceof Error ? error.message : String(error)} Put the keyboard in bootloader mode, then try again.`,
+          retryLabel: "Try again",
+          onRetry: () => void startRestore(),
+        });
+        return;
+      }
+    }
+    const target = flashTarget();
+    if (!target) {
+      return;
+    }
+    // The bootloader may not report a unique serial number, so a wrong
+    // keyboard can't always be caught by BackupSession.restore.
+    const confirmed = window.confirm(
+      `Overwrite this keyboard with the firmware backed up at ${backup.createdAt.toLocaleTimeString()}?\n\nOnly continue if this is the same keyboard the backup came from.`,
+    );
+    if (confirmed) {
+      await runOnDevice("restore", target, false, backup.bytes);
+    }
+  }
+
+  async function runOnDevice(action: "flash" | "restore", target: BackupTarget, withBackup: boolean, bytes: Uint8Array): Promise<void> {
+    const retry = (): void => void (action === "flash" ? startFlash(withBackup) : startRestore());
+
     resultPanel.hidden = true;
-    resultPanel.classList.remove("errored");
+    resultPanel.classList.remove("done", "errored");
     progressPanel.hidden = false;
     resetStepLog(stepLogBody);
+    setBusy(true);
     updateStatus("flashing");
 
     const onStep = (event: FlashStepEvent): void => {
@@ -305,65 +419,82 @@ function wire(app: HTMLDivElement): void {
       appendOrUpdateStepRow(stepLogBody, event);
     };
 
-    const flashPromise: Promise<FlashResult> = device.protocol === "stm32-dfu" ? flashStm32Dfu(device.device, firmwareBytes, onStep) : flashUf2Picoboot(device.device, firmwareBytes, onStep);
+    let backingUp = false;
+    let showResult: () => void;
+    try {
+      if (withBackup) {
+        backingUp = true;
+        const outcome: BackupOutcome = await backups.prepare(target, bytes.length, onStep);
+        backingUp = false;
+        if (outcome === "taken" && backups.current?.coverage === "full-chip") {
+          downloadBackup(backups.current, selectedBoard?.id);
+        } else if (outcome !== "taken") {
+          const label = outcome === "reused" ? "Keeping the backup from before the interrupted flash" : "No backup: the last flash was interrupted, so there's no working firmware to save";
+          onStep({ phase: "backing-up", label, status: "start" });
+          onStep({ phase: "backing-up", label, status: "ok" });
+        }
+      }
 
-    void flashPromise
-      .then((flashResult) => {
-        resultPanel.hidden = false;
-        resultPanel.classList.toggle("done", flashResult.ok);
-        resultPanel.classList.toggle("errored", !flashResult.ok);
-        if (flashResult.ok) {
-          resultContent.innerHTML = `<p class="result-text ok">Success — ${flashResult.bytesWritten} bytes written and verified.</p>`;
+      const result = action === "flash" ? await backups.flash(target, bytes, onStep) : await backups.restore(target, onStep);
+
+      showResult = () => {
+        if (result.ok) {
+          resultPanel.hidden = false;
+          resultPanel.classList.add("done");
+          resultContent.innerHTML = `<p class="result-text ok">${action === "flash" ? "Success" : "Previous firmware restored"} — ${result.bytesWritten} bytes written and verified.</p>`;
+          updateStatus("done");
         } else {
-          renderErrorScreen(resultContent, {
+          showError({
             title: "Verification failed",
-            message: `Flash completed but the readback didn't match what was written (${flashResult.bytesWritten} bytes written). This is safe to retry — every page is erased again before it's rewritten.`,
+            message: `${action === "flash" ? "Flash" : "Restore"} completed but the readback didn't match what was written (${result.bytesWritten} bytes written). This is safe to retry — every page is erased again before it's rewritten.`,
             retryLabel: "Try again",
-            onRetry: () => flashButton.click(),
+            onRetry: retry,
           });
         }
-        updateStatus(flashResult.ok ? "done" : "error");
-      })
-      .catch(async (error: unknown) => {
-        resultPanel.hidden = false;
-        resultPanel.classList.add("errored");
-
-        // A physical disconnect can surface here as an ordinary transfer
-        // failure (e.g. "stall") before the WebUSB `disconnect` event that
-        // clears `device` (via handleDeviceDisconnected) has had a chance
-        // to fire — confirmed on real hardware, not just a theoretical
-        // race. Give it a brief window to arrive before deciding which
-        // message to show, rather than trusting `device`'s state at the
-        // instant this handler starts running.
-        if (device) {
-          await new Promise((resolve) => setTimeout(resolve, 300));
-        }
-
-        if (!device) {
-          renderErrorScreen(resultContent, {
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const disconnected = await wasDisconnected();
+      showResult = () => {
+        if (disconnected) {
+          showError({
             title: "Keyboard disconnected",
-            message: "The connection was lost during flashing. This is safe to retry — every page is erased again before it's rewritten, so nothing already flashed is corrupted. Put the keyboard back in bootloader mode and pair again.",
+            message: backingUp
+              ? "The connection was lost during the backup. Nothing was erased. Put the keyboard back in bootloader mode and pair again."
+              : "The connection was lost during flashing. This is safe to retry — every page is erased again before it's rewritten, so nothing already flashed is corrupted. Put the keyboard back in bootloader mode and pair again.",
             retryLabel: "Pair again",
             onRetry: () => pairButton.click(),
           });
-        } else {
-          renderErrorScreen(resultContent, {
-            title: "Flash failed",
-            message: error instanceof Error ? error.message : String(error),
+        } else if (backingUp) {
+          showError({
+            title: "Backup failed",
+            message: `${message}. Nothing was erased. If you flash without a backup, the current firmware can't be restored.`,
             retryLabel: "Try again",
-            onRetry: () => flashButton.click(),
+            onRetry: retry,
+            secondary: { label: "Flash without backup", onClick: () => void startFlash(false) },
           });
+        } else {
+          showError({ title: action === "flash" ? "Flash failed" : "Restore failed", message, retryLabel: "Try again", onRetry: retry });
         }
-        updateStatus("error");
-      })
-      .finally(() => {
-        // The flash is fully settled at this point — clear the live
-        // activity indicator so it doesn't sit there pulsing forever on
-        // whatever one-shot step happened to run last (e.g. "Leaving DFU
-        // mode"). The step log above already has the full history.
-        renderProgress(progressContainer, undefined);
-        updateFlashButtonState();
-      });
+      };
+    }
+
+    // The operation is fully settled at this point — clear the live
+    // activity indicator so it doesn't sit there pulsing forever on
+    // whatever one-shot step happened to run last (e.g. "Leaving DFU
+    // mode"). The step log above already has the full history. The result
+    // goes last, since setBusy also updates the status line.
+    renderProgress(progressContainer, undefined);
+    setBusy(false);
+    showResult();
+  }
+
+  flashButton.addEventListener("click", () => void startFlash(backupCheckbox.checked));
+  restoreButton.addEventListener("click", () => void startRestore());
+  downloadBackupButton.addEventListener("click", () => {
+    if (backups.current) {
+      downloadBackup(backups.current, selectedBoard?.id);
+    }
   });
 
   resetButton.addEventListener("click", () => {
@@ -379,6 +510,7 @@ function wire(app: HTMLDivElement): void {
     firmwareError.textContent = "";
     deviceInfo.textContent = "";
     confirmCheckbox.checked = false;
+    backupCheckbox.checked = true;
     progressPanel.hidden = true;
     resetStepLog(stepLogBody);
     renderProgress(progressContainer, undefined);
