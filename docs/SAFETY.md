@@ -99,8 +99,9 @@ old/new state. Concretely:
 ## Backup and restore
 
 By default, the current firmware is read before anything is erased, and can
-be written back afterwards (`src/core/backup.ts`). Tested against simulated
-devices only so far; the hardware checks are listed in
+be written back afterwards (`src/core/backup.ts`). Confirmed on real hardware
+2026-12-16 (NuPhy Air75 V2 and Adafruit MacroPad RP2040), including restoring
+after unplugging mid-flash; see
 [`plans/revertable.md`](../plans/revertable.md).
 
 - **`stm32-dfu`** backs up the whole chip and downloads it as a `.bin`. That

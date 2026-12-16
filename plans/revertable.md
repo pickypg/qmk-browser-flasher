@@ -69,13 +69,15 @@ put it back if the flash fails or the new firmware misbehaves.
 
 ### 5. Hardware checks
 
-- [ ] **Air75 V2:** back up, flash, restore, then take a second backup and
+All confirmed on real hardware 2026-12-16.
+
+- [x] **Air75 V2:** back up, flash, restore, then take a second backup and
       compare it with the first. A successful flash always boots the firmware,
       so differences in the saved-settings area are expected; the firmware
       itself should match exactly.
-- [ ] **Air75 V2:** flash the downloaded `.bin` through the file picker.
-- [ ] **MacroPad RP2040:** flash different firmware, then restore.
-- [ ] **Both:** unplug mid-flash, then restore.
+- [x] **Air75 V2:** flash the downloaded `.bin` through the file picker.
+- [x] **MacroPad RP2040:** flash different firmware, then restore.
+- [x] **Both:** unplug mid-flash, then restore.
 
 ### 6. Docs
 
