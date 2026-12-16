@@ -31,54 +31,55 @@ put it back if the flash fails or the new firmware misbehaves.
 
 ### 1. Protocol reads
 
-- [ ] Move the readback loops in `stm32-dfu.ts` and `uf2-picoboot.ts` into
+- [x] Move the readback loops in `stm32-dfu.ts` and `uf2-picoboot.ts` into
       range readers shared by verify and backup. Treat short reads as errors.
-- [ ] `backupStm32Dfu`: read the whole chip, then return it to `dfuIDLE`.
-- [ ] `backupUf2Picoboot`: read a sector-aligned range.
-- [ ] Add a `FirmwareBackup` type and a `backing-up` phase.
+- [x] `backupStm32Dfu`: read the whole chip, then return it to `dfuIDLE`.
+- [x] `backupUf2Picoboot`: read a sector-aligned range.
+- [x] Add a `FirmwareBackup` type and a `backing-up` phase.
 
 ### 2. Backup rules (`src/core/backup.ts`)
 
-- [ ] Back up before the first erase.
-- [ ] After an interrupted flash, reuse the existing backup. If the next RP2040
+- [x] Back up before the first erase.
+- [x] After an interrupted flash, reuse the existing backup. If the next RP2040
       image is larger, add only the sectors that haven't been touched yet.
-- [ ] Take a new backup when a flash starts after a successful one.
-- [ ] Discard a backup that no longer matches what it would restore, such as
+- [x] Take a new backup when a flash starts after a successful one.
+- [x] Discard a backup that no longer matches what it would restore, such as
       when the user flashes without a new one.
-- [ ] Restoring never takes a backup.
+- [x] Restoring never takes a backup.
 
 ### 3. UI
 
-- [ ] "Back up current firmware first" checkbox, on by default.
-- [ ] If the backup fails, erase nothing. Offer "Try again" and "Flash without
+- [x] "Back up current firmware first" checkbox, on by default.
+- [x] If the backup fails, erase nothing. Offer "Try again" and "Flash without
       backup".
-- [ ] Download STM32 backups automatically as a dated `.bin`, with a note that
+- [x] Download STM32 backups automatically as a dated `.bin`, with a note that
       they may contain saved macros.
-- [ ] Offer "Restore previous firmware" after success or failure, pairing again
+- [x] Offer "Restore previous firmware" after success or failure, pairing again
       first if the keyboard has disconnected.
-- [ ] Before restoring, check the protocol (and the serial number, where it's
+- [x] Before restoring, check the protocol (and the serial number, where it's
       useful) and ask the user to confirm it's the same keyboard.
-- [ ] Say that reloading the page loses an RP2040 backup.
+- [x] Say that reloading the page loses an RP2040 backup.
 
 ### 4. Tests
 
-- [ ] Backup contents, short reads, failed reads, and no erase after a failed
+- [x] Backup contents, short reads, failed reads, and no erase after a failed
       backup.
-- [ ] Full backup, flash and restore cycle on both mock devices.
-- [ ] A retry after a partial flash keeps the original backup.
+- [x] Full backup, flash and restore cycle on both mock devices.
+- [x] A retry after a partial flash keeps the original backup.
 
 ### 5. Hardware checks
 
 - [ ] **Air75 V2:** back up, flash, restore, then take a second backup and
-      compare it with the first. Do this without booting the firmware in
-      between, since it may change its saved settings.
+      compare it with the first. A successful flash always boots the firmware,
+      so differences in the saved-settings area are expected; the firmware
+      itself should match exactly.
 - [ ] **Air75 V2:** flash the downloaded `.bin` through the file picker.
 - [ ] **MacroPad RP2040:** flash different firmware, then restore.
 - [ ] **Both:** unplug mid-flash, then restore.
 
 ### 6. Docs
 
-- [ ] Update `docs/SAFETY.md`, `docs/PROTOCOL_NOTES.md`, `README.md` and
+- [x] Update `docs/SAFETY.md`, `docs/PROTOCOL_NOTES.md`, `README.md` and
       `plan.md`.
 
 ## Not included

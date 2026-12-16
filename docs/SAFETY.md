@@ -96,6 +96,29 @@ old/new state. Concretely:
   safe to retry, same reasoning — nothing was left half-written that a
   fresh attempt won't overwrite anyway.
 
+## Backup and restore
+
+By default, the current firmware is read before anything is erased, and can
+be written back afterwards (`src/core/backup.ts`). Tested against simulated
+devices only so far; the hardware checks are listed in
+[`plans/revertable.md`](../plans/revertable.md).
+
+- **`stm32-dfu`** backs up the whole chip and downloads it as a `.bin`. That
+  includes settings stored in flash, so the file can contain saved macros and
+  anything typed into them. A chip with readout protection can't be backed up.
+- **`uf2-picoboot`** backs up only the sectors the new image will erase,
+  because the flash size isn't known. The backup exists only in the open page.
+- If the backup fails, nothing is erased unless the user chooses to flash
+  without one.
+- After an interrupted flash, the backup from before it is kept rather than
+  replaced with half-written firmware.
+- Restoring needs bootloader mode, so a backup doesn't help with the lost
+  `magic-key` or `hid-command` trigger described above.
+- The tool can't always tell two keyboards of the same type apart, because a
+  bootloader's serial number may be missing or not unique. Swapping keyboards
+  after an interrupted flash can therefore leave the second one without a
+  backup of its own. The restore confirmation asks the user to check.
+
 ## Known open risks
 
 - **Windows WinUSB driver requirement**: DFU devices on Windows may need a

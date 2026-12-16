@@ -391,3 +391,17 @@ throws rather than silently flashing the wrong image).
 blocks into one contiguous `FirmwareImage`, throwing on any gap/overlap
 between blocks — real QMK RP2040 builds are a single contiguous image, so
 this is a format-sanity check, not a feature.
+
+## Backup reads
+
+Backups use the same commands as verification: `DFU_UPLOAD` for `stm32-dfu`
+and `PC_READ` for `uf2-picoboot`. Both treat a short read as an error.
+
+- **`stm32-dfu`**: the range comes from the memory-layout descriptor. It must
+  be continuous and readable, or the backup fails. Reading leaves the device
+  in `dfuUPLOAD-IDLE`, so `DFU_ABORT` is sent before flashing. `ensureIdle`
+  also recovers from `dfuUPLOAD-IDLE` and `dfuDNLOAD-IDLE`, which a failed
+  read or write can leave behind.
+- **`uf2-picoboot`**: the range is the image length rounded up to a 4096-byte
+  sector. The interface reset, exclusive access and XIP exit are sent before
+  the backup, then again by the flash.

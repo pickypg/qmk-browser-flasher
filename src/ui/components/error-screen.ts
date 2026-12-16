@@ -3,6 +3,8 @@ export interface ErrorScreenOptions {
   readonly message: string;
   readonly retryLabel: string;
   readonly onRetry: () => void;
+  /** An optional alternative to retrying. */
+  readonly secondary?: { readonly label: string; readonly onClick: () => void };
 }
 
 /** Renders a failure (protocol error, verification mismatch, or disconnect)
@@ -15,6 +17,10 @@ export function renderErrorScreen(container: HTMLElement, options: ErrorScreenOp
     <p class="result-text error">${options.title}</p>
     <p class="result-detail">${options.message}</p>
     <button type="button" class="primary">${options.retryLabel}</button>
+    ${options.secondary ? `<button type="button" data-role="secondary-action">${options.secondary.label}</button>` : ""}
   `;
   container.querySelector("button")!.addEventListener("click", options.onRetry);
+  if (options.secondary) {
+    container.querySelector('[data-role="secondary-action"]')!.addEventListener("click", options.secondary.onClick);
+  }
 }

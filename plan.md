@@ -207,6 +207,11 @@ qmk-browser-flasher/
    `test/core/firmware-parser/uf2.test.ts`) and confirmed end-to-end on
    the user's real MacroPad RP2040 the same day.
 
+8. **M7 — Backup and restore**: read the current firmware before erasing it,
+   and offer to write it back. Implemented and tested against simulated
+   devices; hardware checks are still to do. See
+   [`plans/revertable.md`](plans/revertable.md).
+
 ## 8. Licensing & Attribution
 
 This project touches other people's code and protocol work at several
