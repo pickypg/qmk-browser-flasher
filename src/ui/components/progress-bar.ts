@@ -1,6 +1,7 @@
 import type { FlashPhase, FlashStepEvent } from "../../types/index.js";
 
 const PHASE_LABELS: Record<FlashPhase, string> = {
+  "backing-up": "Backing up",
   preparing: "Preparing",
   flashing: "Flashing",
   verifying: "Verifying",

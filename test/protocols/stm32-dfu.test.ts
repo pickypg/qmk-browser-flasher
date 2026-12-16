@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
+import { BackupSession, type BackupTarget } from "../../src/core/backup.js";
 import { parseDfuSeMemoryLayout } from "../../src/protocols/dfuse-memory-layout.js";
 import { encodeErasePage, encodeMassErase, encodeSetAddress, flashStm32Dfu, planErasePages } from "../../src/protocols/stm32-dfu.js";
 import type { FlashStepEvent } from "../../src/types/index.js";
@@ -17,6 +18,7 @@ const STATE_DFU_IDLE = 2;
 const STATE_DFU_DNBUSY = 4;
 const STATE_DFU_DNLOAD_IDLE = 5;
 const STATE_DFU_MANIFEST = 7;
+const STATE_DFU_UPLOAD_IDLE = 9;
 
 const TRANSFER_SIZE = 2048;
 const PAGE_SIZE = 2048;
@@ -40,6 +42,13 @@ class MockDfuDevice {
   private state = STATE_DFU_IDLE;
   private lastSetAddress = FLASH_BASE;
   corruptReadback = false;
+  /** Number of DFU_UPLOADs to allow before one stalls (failUploadAfter) or
+   * returns one byte too few (shortUploadAfter); null never does. */
+  failUploadAfter: number | null = null;
+  shortUploadAfter: number | null = null;
+  /** Like failNextDownload, but only for the next data block. */
+  failNextWrite = false;
+  serialNumber: string | null = null;
   /** When true, the next DFU_DNLOAD stalls instead of succeeding — for
    * simulating a mid-flash protocol failure (a stall is what a real
    * disconnect/bus error surfaces as, per the real-hardware testing that
@@ -65,6 +74,12 @@ class MockDfuDevice {
     this.flash = new Uint8Array(flashSize).fill(0xff);
   }
 
+  /** A finished flash boots the application; this puts the board back in
+   * DFU mode, as the user would have to. */
+  reenterBootloader(): void {
+    this.state = STATE_DFU_IDLE;
+  }
+
   selectAlternateInterface(): Promise<void> {
     return Promise.resolve();
   }
@@ -75,6 +90,11 @@ class MockDfuDevice {
 
     if (setup.request === DFU_DNLOAD && this.failNextDownload) {
       this.failNextDownload = false;
+      return Promise.resolve({ status: "stall", bytesWritten: 0 });
+    }
+
+    if (setup.request === DFU_DNLOAD && this.failNextWrite && setup.value === DATA_TRANSACTION) {
+      this.failNextWrite = false;
       return Promise.resolve({ status: "stall", bytesWritten: 0 });
     }
 
@@ -108,6 +128,15 @@ class MockDfuDevice {
     }
 
     if (setup.request === DFU_UPLOAD) {
+      this.state = STATE_DFU_UPLOAD_IDLE;
+      if (this.failUploadAfter !== null && this.failUploadAfter-- === 0) {
+        this.failUploadAfter = null;
+        return Promise.resolve({ status: "stall" } as USBInTransferResult);
+      }
+      if (this.shortUploadAfter !== null && this.shortUploadAfter-- === 0) {
+        this.shortUploadAfter = null;
+        length -= 1;
+      }
       const chunkIndex = setup.value - 2;
       const address = this.lastSetAddress - FLASH_BASE + chunkIndex * TRANSFER_SIZE;
       const slice = this.flash.slice(address, address + length);
@@ -281,6 +310,127 @@ describe("flashStm32Dfu", () => {
     const verifyingError = events.find((e) => e.phase === "verifying" && e.status === "error");
     expect(verifyingError?.error).toMatch(/did not match/);
     expect(events.some((e) => e.phase === "finishing" && e.label === "Leaving DFU mode" && e.status === "ok")).toBe(true);
+  });
+});
+
+describe("backup and restore", () => {
+  const original = new Uint8Array(FLASH_SIZE).map((_, i) => (i * 7 + 3) & 0xff);
+  let device: MockDfuDevice;
+  let target: BackupTarget;
+  let session: BackupSession;
+
+  const eraseCount = (): number => device.commands.filter((c) => c.request === DFU_DNLOAD && c.value === 0 && c.bytes?.[0] === 0x41).length;
+
+  beforeEach(() => {
+    device = new MockDfuDevice(FLASH_SIZE);
+    device.flash.set(original);
+    target = { protocol: "stm32-dfu", device: device as unknown as USBDevice };
+    session = new BackupSession();
+  });
+
+  it("reads the whole chip without erasing, whatever the image size", async () => {
+    expect(await session.prepare(target, 64)).toBe("taken");
+
+    expect(session.current).toMatchObject({ protocol: "stm32-dfu", startAddress: FLASH_BASE, coverage: "full-chip" });
+    expect(Array.from(session.current!.bytes)).toEqual(Array.from(original));
+    expect(eraseCount()).toBe(0);
+  });
+
+  it("restores the original contents after a successful flash", async () => {
+    await session.prepare(target, 64);
+    await session.flash(target, new Uint8Array(64).fill(0xaa));
+    device.reenterBootloader();
+    expect(Array.from(device.flash)).not.toEqual(Array.from(original));
+
+    expect((await session.restore(target)).ok).toBe(true);
+    expect(Array.from(device.flash)).toEqual(Array.from(original));
+  });
+
+  it.each(["failUploadAfter", "shortUploadAfter"] as const)("fails without erasing or keeping a partial backup (%s)", async (fault) => {
+    device[fault] = 1;
+    const events: FlashStepEvent[] = [];
+
+    await expect(session.prepare(target, 64, (event) => events.push(event))).rejects.toThrow(/offset 0x800/);
+
+    expect(session.current).toBeNull();
+    expect(eraseCount()).toBe(0);
+    expect(events.at(-1)).toMatchObject({ phase: "backing-up", status: "error" });
+    // The device was left mid-upload; flashing anyway still has to work.
+    expect((await session.flash(target, new Uint8Array(64))).ok).toBe(true);
+  });
+
+  it("keeps the original backup when retrying an interrupted flash", async () => {
+    await session.prepare(target, 64);
+    device.failNextWrite = true;
+    await expect(session.flash(target, new Uint8Array(64).fill(0xaa))).rejects.toThrow(/stall/);
+
+    expect(await session.prepare(target, 64)).toBe("reused");
+    expect(Array.from(session.current!.bytes)).toEqual(Array.from(original));
+    await session.restore(target);
+    expect(Array.from(device.flash)).toEqual(Array.from(original));
+  });
+
+  it("keeps the original backup after a failed verification", async () => {
+    await session.prepare(target, 64);
+    device.corruptReadback = true;
+    expect((await session.flash(target, new Uint8Array(64))).ok).toBe(false);
+    device.reenterBootloader();
+    device.corruptReadback = false;
+
+    expect(await session.prepare(target, 64)).toBe("reused");
+  });
+
+  it("takes a new backup once a flash has succeeded", async () => {
+    await session.prepare(target, 64);
+    await session.flash(target, new Uint8Array(64).fill(0xaa));
+    device.reenterBootloader();
+
+    expect(await session.prepare(target, 64)).toBe("taken");
+    expect(session.current!.bytes[0]).toBe(0xaa);
+  });
+
+  it("doesn't back up half-written firmware after an interrupted flash that had no backup", async () => {
+    device.failNextWrite = true;
+    await expect(session.flash(target, new Uint8Array(64))).rejects.toThrow(/stall/);
+
+    expect(await session.prepare(target, 64)).toBe("unavailable");
+    expect(session.current).toBeNull();
+  });
+
+  it("drops an outdated backup when flashing again without one", async () => {
+    await session.prepare(target, 64);
+    await session.flash(target, new Uint8Array(64));
+    device.reenterBootloader();
+    await session.flash(target, new Uint8Array(64));
+
+    expect(session.current).toBeNull();
+    await expect(session.restore(target)).rejects.toThrow(/no backup/);
+  });
+
+  it("keeps the backup if a flash is rejected before erasing anything", async () => {
+    await session.prepare(target, 64);
+    await session.flash(target, new Uint8Array(64));
+    await expect(session.flash(target, new Uint8Array(FLASH_SIZE + 1))).rejects.toThrow(/larger than/);
+
+    expect(session.current).not.toBeNull();
+  });
+
+  it("treats a different serial number as a different keyboard", async () => {
+    device.serialNumber = "A";
+    await session.prepare(target, 64);
+    device.failNextWrite = true;
+    await expect(session.flash(target, new Uint8Array(64))).rejects.toThrow(/stall/);
+
+    const other = new MockDfuDevice(FLASH_SIZE);
+    other.serialNumber = "B";
+    const otherTarget: BackupTarget = { protocol: "stm32-dfu", device: other as unknown as USBDevice };
+    await expect(session.restore(otherTarget)).rejects.toThrow(/different keyboard/);
+    expect(await session.prepare(otherTarget, 64)).toBe("taken");
+  });
+
+  it("refuses to restore to a different protocol", async () => {
+    await session.prepare(target, 64);
+    await expect(session.restore({ ...target, protocol: "uf2-picoboot" })).rejects.toThrow(/stm32-dfu/);
   });
 });
 

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
+import { BackupSession, type BackupTarget } from "../../src/core/backup.js";
 import { findPicobootInterface, flashUf2Picoboot, RP2040_FLASH_BASE } from "../../src/protocols/uf2-picoboot.js";
 import type { FlashStepEvent } from "../../src/types/index.js";
 
@@ -8,6 +9,7 @@ const PC_REBOOT = 0x02;
 const PC_FLASH_ERASE = 0x03;
 const PC_WRITE = 0x05;
 const PC_EXIT_XIP = 0x06;
+const PC_READ = 0x84;
 
 const SECTOR_SIZE = 4096;
 const FLASH_SIZE = SECTOR_SIZE * 3;
@@ -233,5 +235,67 @@ describe("flashUf2Picoboot", () => {
     await flashUf2Picoboot(device as unknown as USBDevice, bytes);
 
     expect(device.commandLog.at(-1)).toBe(PC_REBOOT);
+  });
+});
+
+describe("backup and restore", () => {
+  const original = new Uint8Array(FLASH_SIZE).map((_, i) => (i * 7 + 3) & 0xff);
+  let device: MockPicobootDevice;
+  let target: BackupTarget;
+  let session: BackupSession;
+
+  beforeEach(() => {
+    device = new MockPicobootDevice(FLASH_SIZE);
+    device.flash.set(original);
+    target = { protocol: "uf2-picoboot", device: device as unknown as USBDevice };
+    session = new BackupSession();
+  });
+
+  it("reads exactly the sectors the image will erase, without erasing", async () => {
+    expect(await session.prepare(target, SECTOR_SIZE + 16)).toBe("taken");
+
+    expect(session.current).toMatchObject({ protocol: "uf2-picoboot", startAddress: RP2040_FLASH_BASE, coverage: "erased-range" });
+    expect(Array.from(session.current!.bytes)).toEqual(Array.from(original.subarray(0, SECTOR_SIZE * 2)));
+    expect(device.commandLog).not.toContain(PC_FLASH_ERASE);
+  });
+
+  it("restores the original contents after a successful flash", async () => {
+    await session.prepare(target, 300);
+    await session.flash(target, new Uint8Array(300).fill(0xaa));
+    expect(Array.from(device.flash)).not.toEqual(Array.from(original));
+
+    expect((await session.restore(target)).ok).toBe(true);
+    expect(Array.from(device.flash)).toEqual(Array.from(original));
+  });
+
+  it("fails without erasing when the read fails", async () => {
+    device.failCmdId = PC_READ;
+    await expect(session.prepare(target, 64)).rejects.toThrow(/stall/);
+
+    expect(session.current).toBeNull();
+    expect(device.commandLog).not.toContain(PC_FLASH_ERASE);
+  });
+
+  it("extends the original backup when a larger image follows an interrupted flash", async () => {
+    await session.prepare(target, 64);
+    device.failCmdId = PC_WRITE;
+    await expect(session.flash(target, new Uint8Array(64))).rejects.toThrow(/stall/);
+    expect(device.flash[0]).toBe(0xff); // erased, not rewritten
+
+    expect(await session.prepare(target, SECTOR_SIZE * 2)).toBe("taken");
+    expect(Array.from(session.current!.bytes)).toEqual(Array.from(original.subarray(0, SECTOR_SIZE * 2)));
+
+    await session.flash(target, new Uint8Array(SECTOR_SIZE * 2));
+    await session.restore(target);
+    expect(Array.from(device.flash)).toEqual(Array.from(original));
+  });
+
+  it("drops a backup that can't undo a larger flash made without extending it", async () => {
+    await session.prepare(target, 64);
+    device.failCmdId = PC_WRITE;
+    await expect(session.flash(target, new Uint8Array(64))).rejects.toThrow(/stall/);
+
+    await session.flash(target, new Uint8Array(SECTOR_SIZE * 2));
+    expect(session.current).toBeNull();
   });
 });
